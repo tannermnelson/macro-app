@@ -1,9 +1,12 @@
-﻿const CACHE_NAME = "macro-hub-2026-08-03-v16";
+const CACHE_NAME = "macro-hub-2026-12-22-v17";
 const APP_SHELL = [
   "./",
   "./index.html",
   "./manifest.webmanifest",
   "./app-icon.svg",
+  "./icons/icon-180.png",
+  "./icons/icon-192.png",
+  "./icons/icon-512.png",
   "./assets/theme/david-goggins-bg.jpg",
   "./assets/theme/starwars.webp",
   "./assets/theme/starwars2.jpg",
@@ -18,7 +21,7 @@ const APP_SHELL = [
   "./assets/desserts/high-protein-rice-pudding.webp",
   "./assets/desserts/peanut-butter-protein-cookie.webp",
   "./assets/desserts/protein-brownie-bowl.webp",
-  "./assets/desserts/protein-cinnamon-rolls.png",
+  "./assets/desserts/protein-cinnamon-rolls.webp",
   "./assets/desserts/protein-ice-cream-base.webp",
   "./assets/desserts/silken-tofu-mocha-mousse.webp",
   "./assets/sounds/goggins-boats.mp3",
@@ -28,7 +31,10 @@ const APP_SHELL = [
 
 self.addEventListener("install", (event) => {
   event.waitUntil(
-    caches.open(CACHE_NAME).then((cache) => cache.addAll(APP_SHELL)).catch(() => {})
+    // One missing file must not stop everything else from working offline.
+    caches.open(CACHE_NAME).then((cache) => Promise.allSettled(
+      APP_SHELL.map((path) => cache.add(new Request(path, { cache: "reload" })))
+    ))
   );
 });
 
@@ -36,7 +42,7 @@ self.addEventListener("activate", (event) => {
   event.waitUntil(
     caches.keys()
       .then((keys) => Promise.all(
-        keys.filter((key) => key !== CACHE_NAME).map((key) => caches.delete(key))
+        keys.filter((key) => key.startsWith("macro-hub-") && key !== CACHE_NAME).map((key) => caches.delete(key))
       ))
       .then(() => self.clients.claim())
   );
@@ -56,8 +62,10 @@ self.addEventListener("fetch", (event) => {
     event.respondWith(
       fetch(request)
         .then((response) => {
-          const copy = response.clone();
-          caches.open(CACHE_NAME).then((cache) => cache.put("./index.html", copy));
+          if (response.ok) {
+            const copy = response.clone();
+            event.waitUntil(caches.open(CACHE_NAME).then((cache) => cache.put("./index.html", copy)));
+          }
           return response;
         })
         .catch(() => caches.match("./index.html"))
@@ -65,10 +73,13 @@ self.addEventListener("fetch", (event) => {
     return;
   }
 
+  // Phones ask for audio in pieces, which the cache can't store, so let those through.
+  if (request.headers.has("range")) return;
+
   event.respondWith(
     caches.match(request).then((cached) => {
       const fetchAndCache = fetch(request).then((response) => {
-        if (response && response.ok) {
+        if (response && response.status === 200) {
           const copy = response.clone();
           caches.open(CACHE_NAME).then((cache) => cache.put(request, copy));
         }
@@ -78,20 +89,3 @@ self.addEventListener("fetch", (event) => {
     })
   );
 });
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
