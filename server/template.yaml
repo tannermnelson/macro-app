@@ -1,0 +1,98 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Transform: AWS::Serverless-2016-10-31
+Description: Meal photo estimates for Macro Hub. Asks Claude on Amazon Bedrock, with daily limits.
+
+Parameters:
+  AlertEmail:
+    Type: String
+    Description: Email address for the AWS spending alert.
+    AllowedPattern: "[^@ ]+@[^@ ]+"
+  MonthlyBudget:
+    Type: Number
+    Default: 10
+    Description: Email me as this AWS account's monthly bill nears this many dollars. It warns, it does not stop anything.
+  DailyLimit:
+    Type: Number
+    Default: 60
+    Description: Most estimates a day for everyone together. This is the real cap on cost.
+  DailyLimitPerPerson:
+    Type: Number
+    Default: 15
+    Description: Most estimates a day from one internet connection.
+  Model:
+    Type: String
+    Default: anthropic.claude-opus-5-5
+    Description: Claude model on Amazon Bedrock.
+  AppOrigin:
+    Type: String
+    Default: https://tannermnelson.github.io
+    Description: The address the app is opened from.
+
+Resources:
+  Usage:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions: [{ AttributeName: id, AttributeType: S }]
+      KeySchema: [{ AttributeName: id, KeyType: HASH }]
+      TimeToLiveSpecification: { AttributeName: expires, Enabled: true }
+
+  Estimate:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: .
+      Handler: src/index.handler
+      Runtime: nodejs24.x
+      Architectures: [arm64]
+      MemorySize: 512
+      Timeout: 80
+      Environment:
+        Variables:
+          MODEL_ID: !Sub global.${Model}
+          USAGE_TABLE: !Ref Usage
+          APP_ORIGIN: !Ref AppOrigin
+          DAILY_LIMIT: !Ref DailyLimit
+          DAILY_LIMIT_PER_PERSON: !Ref DailyLimitPerPerson
+      # The function signs in to Bedrock with these permissions, so there is no AI key to store or leak.
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action: bedrock:InvokeModel
+              Resource:
+                - !Sub arn:aws:bedrock:${AWS::Region}:${AWS::AccountId}:inference-profile/global.${Model}
+                - !Sub arn:aws:bedrock:*::foundation-model/${Model}
+                - !Sub arn:aws:bedrock:::foundation-model/${Model}
+            - Effect: Allow
+              Action: dynamodb:UpdateItem
+              Resource: !GetAtt Usage.Arn
+      FunctionUrlConfig:
+        AuthType: NONE
+        Cors:
+          AllowOrigins: [!Ref AppOrigin]
+          AllowMethods: [POST]
+          AllowHeaders: [content-type]
+          MaxAge: 86400
+
+  Logs:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /aws/lambda/${Estimate}
+      RetentionInDays: 14
+
+  SpendingAlert:
+    Type: AWS::Budgets::Budget
+    Properties:
+      Budget:
+        BudgetType: COST
+        TimeUnit: MONTHLY
+        BudgetLimit: { Amount: !Ref MonthlyBudget, Unit: USD }
+      NotificationsWithSubscribers:
+        - Notification: { NotificationType: ACTUAL, ComparisonOperator: GREATER_THAN, Threshold: 80 }
+          Subscribers: [{ SubscriptionType: EMAIL, Address: !Ref AlertEmail }]
+        - Notification: { NotificationType: FORECASTED, ComparisonOperator: GREATER_THAN, Threshold: 100 }
+          Subscribers: [{ SubscriptionType: EMAIL, Address: !Ref AlertEmail }]
+
+Outputs:
+  EstimateUrl:
+    Description: Send this address to Claude. It goes into MEAL_AI_URL in index.html.
+    Value: !GetAtt EstimateUrl.FunctionUrl

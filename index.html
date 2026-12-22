@@ -345,6 +345,8 @@ details[open] > summary::before { transform: rotate(90deg); }
 .steps { margin: 6px 0 0; padding-left: 20px; color: var(--muted); font-size: .86rem; line-height: 1.5; }
 .photo { display: grid; place-items: center; min-height: 120px; border: 1px dashed var(--accent); border-radius: 12px; background: color-mix(in srgb, var(--accent) 8%, var(--box-bg)); color: var(--accent-dark); font-weight: 700; text-align: center; cursor: pointer; overflow: hidden; }
 .photo img { width: 100%; max-height: 220px; object-fit: cover; }
+.estimate .stepper { grid-template-columns: 38px 38px; }
+.estimate .head { margin: 14px 0 4px; }
 .thumb { width: 58px; height: 58px; flex: none; border-radius: 10px; object-fit: cover; }
 .run { display: grid; grid-template-columns: 74px minmax(0, 1fr); gap: 8px 10px; padding: 12px 0 12px 10px; border-top: 1px solid var(--line); border-left: 4px solid var(--run, transparent); }
 .run .fields { grid-column: 1 / -1; display: grid; grid-template-columns: 1fr 1.2fr; gap: 6px; }
@@ -614,6 +616,9 @@ const BACKUP_SNOOZE_KEY = "macroBackupSnooze";
 const SOUND_OFF_KEY = "macroSoundOff";
 const CHEAT_DAY_KEY = "macroCheatCountedDate";
 const STARTER_KEY = "macroStarterFoods";
+// Address of the small server in /server that holds the AI key. While this is
+// empty, the Meal Photo screen works without the AI estimate button.
+const MEAL_AI_URL = "";
 USER_DATA_KEYS.push(STARTER_KEY, WATER_KEY, SOUND_OFF_KEY, CHEAT_DAY_KEY);
 const JSON_SHAPES = {
   [STORAGE_KEY]: "array", [PROFILE_DATA_KEY]: "object", [CHEAT_KEY]: "object", [TRAVEL_MEALS_KEY]: "array",
@@ -637,7 +642,7 @@ function safeSet(key, value) {
     if (key !== "macroView") writeCount += 1; // moving between screens doesn't block an undo
     return true;
   } catch (error) {
-    toast("Your phone's storage for this app is full, so that change was not saved. Delete old travel photos, then try again.");
+    toast("Your phone's storage for this app is full, so that change was not saved. Delete old photo meals, then try again.");
     return false;
   }
 }
@@ -713,9 +718,13 @@ function settlePendingUpdateBackup() {
 }
 
 let DATA = [];
+// What's typed on the Meal Photo screen, kept so moving between screens doesn't lose it.
+function newPhotoDraft() {
+  return { photo: "", image: "", name: "", note: "", calories: "", protein: "", carbs: "", fat: "", date: "", status: "", message: "", foods: [], confidence: "", assumptions: "" };
+}
 const VIEWS = ["home", "meal", "weekly", "bank", "more", "cheat", "travel", "desserts", "marathon", "archive"];
 const state = {
-  view: "home", query: "", modal: null, editingProfile: false, marathonUnlocked: false, travelPhotoPreview: "",
+  view: "home", query: "", modal: null, editingProfile: false, marathonUnlocked: false, photoDraft: newPhotoDraft(),
   bankTab: "foods", bankGroup: "", openMeals: new Set(), openSuggest: 0, weekOffset: 0, monthOffset: 0, browseId: "", chartDay: ""
 };
 
@@ -906,16 +915,40 @@ const mealInstancesForSlot = (slot) => instancesOf(state, slot);
 const instanceTotals = (instance) => mealMacroTotals(mealMatchesFor(instance.id, mealById(instance.mealId)));
 const slotTotals = (slot) => mealInstancesForSlot(slot).reduce((total, instance) => addInto(total, instanceTotals(instance)), zero());
 const planHasMeals = (plan) => MEAL_PLAN_SLOTS.some((slot) => instancesOf(plan, slot).length);
+// Photo meals belong to one date. They are not part of the plan, which repeats every day.
+const loggedMeals = (dateKey = todayKey()) => (Array.isArray(state.dayLog[dateKey]?.photoMeals) ? state.dayLog[dateKey].photoMeals : []);
+const loggedTotals = () => loggedMeals().reduce((total, meal) => addInto(total, meal), zero());
+
+function changeLoggedMeals(dateKey, meals, meal, direction) {
+  const day = currentDayLog(dateKey);
+  day.photoMeals = meals;
+  if (dateKey === todayKey()) { snapshotTodayNutrition(); return; }
+  // Earlier days only keep their totals, so adjust those directly.
+  ["nutrition", "eaten"].forEach((name) => {
+    const total = addInto({ ...zero(), ...(day[name] || {}) }, meal, direction);
+    MACROS.forEach((key) => { total[key] = Math.max(0, total[key]); });
+    day[name] = total;
+  });
+  saveDayLog();
+}
+
+function logMeal(dateKey, meal) {
+  const food = meal.items[0]?.inlineFood || previewTotals(meal);
+  const entry = { id: `log-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`, mealId: meal.id, name: meal.name };
+  MACROS.forEach((key) => { entry[key] = parseNumber(food[key]); });
+  changeLoggedMeals(dateKey, [...loggedMeals(dateKey), entry], entry, 1);
+}
+
 const cheatCounts = () => localStorage.getItem(CHEAT_DAY_KEY) === todayKey();
 
 function dailyMealTotals() {
-  const total = MEAL_PLAN_SLOTS.reduce((sum, slot) => addInto(sum, slotTotals(slot)), zero());
+  const total = MEAL_PLAN_SLOTS.reduce((sum, slot) => addInto(sum, slotTotals(slot)), loggedTotals());
   return cheatCounts() ? addInto(total, cheatTotals()) : total;
 }
 
 function eatenTotals() {
   const done = currentDayLog().doneMeals;
-  const total = zero();
+  const total = loggedTotals();
   MEAL_PLAN_SLOTS.forEach((slot) => mealInstancesForSlot(slot).forEach((instance) => {
     if (done[instance.id]) addInto(total, instanceTotals(instance));
   }));
@@ -1890,6 +1923,7 @@ function viewMeal() {
       <div class="btn-grid"><button class="btn" data-act="open" data-modal="goals">Daily goals</button><button class="btn" data-act="open" data-modal="templates">Day templates</button><button class="btn" data-act="open" data-modal="grocery">Grocery list</button><button class="btn danger" data-act="clearPlan" ${planHasMeals(state) ? "" : "disabled"}>Clear the day</button></div>
       <p class="muted" style="text-align:center">Your plan carries over each day. The checkmarks start fresh.</p>
       ${cheatCounts() ? `<section class="card row"><div class="grow"><b>Cheat day is counted in today</b>${macroLine(cheatTotals())}</div><button class="btn small" data-act="go" data-view="cheat">View</button></section>` : ""}
+      ${loggedCard(todayKey())}
       ${slots}
     </main>`;
 }
@@ -1970,7 +2004,7 @@ function viewMore() {
   return `${topbar("More")}
     <main class="stack">
       <h2 class="label">Log and browse</h2>
-      ${link("travel", "camera", "Meal photo", "Snap an unplanned meal and add its macros to today")}
+      ${link("travel", "camera", "Meal photo", MEAL_AI_URL ? "Snap a meal and let AI estimate its macros" : "Snap an unplanned meal and add its macros to a day")}
       ${link("cheat", "burger", "Cheat day", "Restaurant meals with estimated macros")}
       ${link("desserts", "treat", "Protein desserts", "Recipes you can add to today")}
       ${link("marathon", "run", "Marathon prep", "Planned vs actual runs, locked with your code")}
@@ -2009,27 +2043,55 @@ function viewCheat() {
     </main>`;
 }
 
-const photoBox = () => (state.travelPhotoPreview ? `<img src="${esc(state.travelPhotoPreview)}" alt="Your meal photo">` : `<span>${icon("camera")}<br>Take or choose a photo</span>`);
+const photoBox = () => (state.photoDraft.photo ? `<img src="${esc(state.photoDraft.photo)}" alt="Your meal photo">` : `<span>${icon("camera")}<br>Take or choose a photo</span>`);
+const draftDay = () => (state.photoDraft.date && state.photoDraft.date < todayKey() ? state.photoDraft.date : todayKey());
+const dayName = (key) => (key === todayKey() ? "today" : shortDateLabel(key));
+
+function loggedCard(dateKey) {
+  const meals = loggedMeals(dateKey);
+  if (!meals.length) return "";
+  return `<section class="card"><h2>Photo meals logged ${dateKey === todayKey() ? "today" : `on ${esc(shortDateLabel(dateKey))}`}</h2>${meals.map((meal) => `<div class="line"><div class="grow"><strong>${esc(meal.name)}</strong>${macroLine(meal)}</div><button class="btn small danger" data-act="removeLogged" data-day="${esc(dateKey)}" data-id="${esc(meal.id)}" aria-label="Remove ${esc(meal.name)}">Remove</button></div>`).join("")}</section>`;
+}
+
+// The AI part of the Meal Photo screen: the button, then what it found.
+function estimatePanel() {
+  const draft = state.photoDraft;
+  const loading = draft.status === "loading";
+  const label = loading ? "Estimating, about 10 to 20 seconds..." : draft.foods.length ? "Estimate again" : "Estimate macros with AI";
+  return `<button class="btn ${draft.foods.length ? "" : "primary"}" type="button" data-act="estimateMeal" style="width:100%" ${loading ? "disabled" : ""}>${label}</button>
+    ${draft.message ? `<p class="error" role="alert">${esc(draft.message)}</p>` : ""}
+    ${draft.foods.length ? `<div class="estimate"><div class="head"><h3>What the AI sees</h3><span class="tag">${{ low: "Rough guess", medium: "Fair guess", high: "Good guess" }[draft.confidence] || "Estimate"}</span></div>
+      ${draft.foods.map((food, index) => `<div class="line"><div class="grow"><strong>${esc(food.name)}</strong><span class="muted">${esc(food.portion)}${food.times === 1 ? "" : ` x ${serv(food.times)}`}</span>${macroLine(addInto(zero(), food, food.times))}</div>
+        <div class="stepper"><button type="button" data-act="foodTimes" data-index="${index}" data-step="-0.25" aria-label="Less ${esc(food.name)}">-</button><button type="button" data-act="foodTimes" data-index="${index}" data-step="0.25" aria-label="More ${esc(food.name)}">+</button></div></div>`).join("")}
+      ${draft.assumptions ? `<p class="muted" style="margin-top:6px">${esc(draft.assumptions)}</p>` : ""}
+      <p class="muted" style="margin-top:6px">Something off? Use - and + to change a portion, add detail above and estimate again, or edit the totals below.</p></div>` : `<p class="muted" style="margin-top:6px">Your photo and description are sent to an AI service to make the estimate.</p>`}`;
+}
+
 function viewTravel() {
   const inPlan = new Set(MEAL_PLAN_SLOTS.flatMap((slot) => mealInstancesForSlot(slot).map((instance) => instance.mealId)));
+  const draft = state.photoDraft;
+  const day = draftDay();
+  const field = (name, label) => `<label class="field"><span>${label}</span><input name="${name}" inputmode="decimal" value="${esc(draft[name])}" data-draft></label>`;
   return `${topbar("Meal Photo", "more")}
     <main class="stack">
-      <section class="card"><h2>Log an unplanned meal</h2><p class="muted" style="margin:4px 0 12px">The photo is a reminder for you. Enter your best guess at the macros.</p>
+      <section class="card"><h2>Log a meal</h2><p class="muted" style="margin:4px 0 12px">${MEAL_AI_URL ? "Take a photo, let AI estimate the macros, then check them before you add it." : "The photo is a reminder for you. Enter your best guess at the macros."}</p>
         <form class="form" data-form="travel">
           <label class="photo full"><span data-photo>${photoBox()}</span><input type="file" accept="image/*" data-change="photo" hidden></label>
-          <button class="btn small full" type="button" data-act="clearPhoto" ${state.travelPhotoPreview ? "" : "hidden"}>Remove photo</button>
-          <label class="field full"><span>Meal name</span><input name="name" placeholder="Airport chicken bowl"></label>
-          <label class="field"><span>Calories</span><input name="calories" inputmode="decimal"></label><label class="field"><span>Protein (g)</span><input name="protein" inputmode="decimal"></label>
-          <label class="field"><span>Carbs (g)</span><input name="carbs" inputmode="decimal"></label><label class="field"><span>Fat (g)</span><input name="fat" inputmode="decimal"></label>
-          <label class="field full"><span>Notes</span><input name="note" placeholder="Restaurant, sauce, portion size"></label>
-          <button class="btn primary full">Add to today's plan</button>
+          <button class="btn small full" type="button" data-act="clearPhoto" ${draft.photo ? "" : "hidden"}>Remove photo</button>
+          <label class="field full"><span>Describe it (optional)</span><textarea name="note" rows="2" maxlength="600" data-draft placeholder="Chicken bowl, double rice, chipotle mayo, cooked in butter">${esc(draft.note)}</textarea></label>
+          ${MEAL_AI_URL ? `<div class="full" data-estimate aria-live="polite">${estimatePanel()}</div>` : ""}
+          <label class="field full"><span>Meal name</span><input name="name" value="${esc(draft.name)}" data-draft placeholder="Airport chicken bowl"></label>
+          ${field("calories", "Calories")}${field("protein", "Protein (g)")}${field("carbs", "Carbs (g)")}${field("fat", "Fat (g)")}
+          <label class="field full"><span>Day</span><input type="date" name="date" value="${day}" max="${todayKey()}" data-change="draftDate"></label>
+          <button class="btn primary full">Add to ${esc(dayName(day))}</button>
         </form></section>
+      ${loggedCard(day)}
       <h2 class="label">Saved photo meals</h2>
       ${state.travelMeals.map((meal) => {
         const food = meal.items[0]?.inlineFood || {};
         const added = Date.parse(meal.createdAt || "");
         return `<article class="card item"><div class="row">${meal.photo ? `<img class="thumb" src="${esc(meal.photo)}" alt="">` : ""}<div class="grow"><div class="item-title">${esc(meal.name)}</div>${macroLine({ ...zero(), ...food })}<p class="muted">${[added ? new Date(added).toLocaleDateString() : "", esc(meal.note)].filter(Boolean).join(" · ")}</p></div></div>
-          <div class="actions">${inPlan.has(meal.id) ? `<span class="tag" style="align-self:center">In today's plan</span><button class="btn small" data-act="unplanTravel" data-meal="${esc(meal.id)}">Take out of plan</button>` : `<button class="btn small primary" data-act="addMeal" data-slot="${TRAVEL_SLOT}" data-meal="${esc(meal.id)}">Add to today</button>`}<button class="btn small danger" data-act="deleteTravel" data-meal="${esc(meal.id)}">Delete</button></div></article>`;
+          <div class="actions">${inPlan.has(meal.id) ? `<span class="tag" style="align-self:center">In today's plan</span><button class="btn small" data-act="unplanTravel" data-meal="${esc(meal.id)}">Take out of plan</button>` : `<button class="btn small primary" data-act="logSaved" data-meal="${esc(meal.id)}">Add to ${esc(dayName(day))}</button>`}<button class="btn small danger" data-act="deleteTravel" data-meal="${esc(meal.id)}">Delete</button></div></article>`;
       }).join("") || empty("Meals you log here are saved so you can reuse them.")}
     </main>`;
 }
@@ -2131,6 +2193,7 @@ const SHEETS = {
     ["Today", "Add saved meals or single foods to each slot. Tap the circle when you've eaten it. Tap a meal to change servings, for every day or just today."],
     ["Week", "Copy today's plan onto any day, load a day back, and get one grocery list for the week."],
     ["Foods", "Every food and saved meal. Edit macros once and every meal using that food updates."],
+    ["Meal photo", "Log a meal from a photo or your own numbers. It counts only on the day you pick and doesn't repeat like your plan."],
     ["More", "Meal photos, cheat day, desserts, marathon prep, past phases and backups."],
     ["Your data", "Saved only in this browser. Updates to the app never erase it, but clearing browser data does, so save a backup now and then."]
   ].map(([title, text]) => `<div class="line"><div><strong>${title}</strong><span class="muted">${text}</span></div></div>`).join("") }),
@@ -2435,7 +2498,22 @@ const ACTIONS = {
 
   clearCheat: () => { withUndo("Cheat day cleared", () => { state.cheatEntries = {}; saveJSON(CHEAT_KEY, {}); snapshotTodayNutrition(); }); render(); },
   removeCheat: (d) => { withUndo("Removed", () => { state.cheatEntries[d.slot] = state.cheatEntries[d.slot].filter((_, index) => index !== Number(d.index)); saveJSON(CHEAT_KEY, state.cheatEntries); snapshotTodayNutrition(); }); render(); },
-  clearPhoto: () => { state.travelPhotoPreview = ""; updatePhoto(); },
+  clearPhoto: () => { Object.assign(state.photoDraft, { photo: "", image: "" }); resetEstimate(); updatePhoto(); },
+  estimateMeal: () => estimateMeal(),
+  foodTimes: (d) => {
+    const food = state.photoDraft.foods[Number(d.index)];
+    food.times = tidyServing(food.times + Number(d.step));
+    useEstimateTotals();
+    updateEstimate();
+  },
+  logSaved: (d) => { const meal = mealById(d.meal); const day = draftDay(); withUndo(`${meal.name} added to ${dayName(day)}`, () => logMeal(day, meal)); render(); },
+  removeLogged: (d) => {
+    const meals = loggedMeals(d.day);
+    const meal = meals.find((entry) => entry.id === d.id);
+    if (!meal) return;
+    withUndo(`${meal.name} removed`, () => changeLoggedMeals(d.day, meals.filter((entry) => entry !== meal), meal, -1));
+    render();
+  },
   unplanTravel: (d) => { withUndo("Taken out of today's plan", () => MEAL_PLAN_SLOTS.forEach((slot) => mealInstancesForSlot(slot).filter((instance) => instance.mealId === d.meal).forEach((instance) => removeFromPlan(instance.id)))); render(); },
   deleteTravel: (d) => { withUndo("Photo meal deleted", () => { state.travelMeals = state.travelMeals.filter((meal) => meal.id !== d.meal); saveJSON(TRAVEL_MEALS_KEY, state.travelMeals); snapshotTodayNutrition(); }); render(); },
 
@@ -2492,7 +2570,79 @@ function updatePhoto() {
   const box = document.querySelector("[data-photo]");
   if (!box) return;
   box.innerHTML = photoBox();
-  document.querySelector('[data-act="clearPhoto"]').hidden = !state.travelPhotoPreview;
+  document.querySelector('[data-act="clearPhoto"]').hidden = !state.photoDraft.photo;
+}
+
+/* ---------- AI meal estimate ---------- */
+let estimateRequest = null;
+
+// Refreshes only the estimate and the totals, so text being typed elsewhere is left alone.
+function updateEstimate() {
+  const panel = document.querySelector("[data-estimate]");
+  if (!panel) return;
+  panel.innerHTML = estimatePanel();
+  const form = panel.closest("form");
+  ["name", ...MACROS].forEach((key) => { form.elements[key].value = state.photoDraft[key]; });
+}
+
+function useEstimateTotals() {
+  const draft = state.photoDraft;
+  const total = draft.foods.reduce((sum, food) => addInto(sum, food, food.times), zero());
+  MACROS.forEach((key) => { draft[key] = String(Math.round(total[key])); });
+}
+
+// A different photo makes the old estimate wrong, so its numbers go too.
+function resetEstimate() {
+  estimateRequest?.abort();
+  estimateRequest = null;
+  const draft = state.photoDraft;
+  if (draft.foods.length) Object.assign(draft, { name: "", calories: "", protein: "", carbs: "", fat: "" });
+  Object.assign(draft, { status: "", message: "", foods: [], confidence: "", assumptions: "" });
+  updateEstimate();
+}
+
+async function estimateMeal() {
+  const draft = state.photoDraft;
+  if (draft.status === "loading") return;
+  if (!draft.image && !draft.note.trim()) { draft.message = "Add a photo or describe the meal first."; updateEstimate(); return; }
+  const request = new AbortController();
+  estimateRequest = request;
+  const timer = setTimeout(() => request.abort(), 90000);
+  Object.assign(draft, { status: "loading", message: "" });
+  updateEstimate();
+  let message = "";
+  try {
+    const response = await fetch(MEAL_AI_URL, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ image: draft.image, description: draft.note.trim() }), signal: request.signal });
+    const result = await response.json().catch(() => ({}));
+    if (estimateRequest !== request) return;
+    const foods = (Array.isArray(result.foods) ? result.foods : []).filter(Boolean).map((food) => ({ name: String(food.name || "Food"), portion: String(food.portion || ""), times: 1, ...Object.fromEntries(MACROS.map((key) => [key, positive(food[key])])) }));
+    if (!response.ok) message = String(result.message || "The estimate didn't work this time. Try again.");
+    else if (!foods.length) message = "No food found. Try a clearer photo, or describe the meal.";
+    else {
+      const previousName = draft.aiName;
+      const aiName = String(result.name || "Photo meal");
+      Object.assign(draft, { foods, aiName, confidence: String(result.confidence || ""), assumptions: String(result.assumptions || "") });
+      if (!draft.name.trim() || draft.name === previousName) draft.name = aiName;
+      useEstimateTotals();
+    }
+  } catch (error) {
+    if (estimateRequest !== request) return; // the photo was changed or removed
+    message = request.signal.aborted ? "The estimate took too long. Try again." : "Couldn't reach the AI. Check your connection, or type the macros in.";
+  } finally {
+    clearTimeout(timer);
+  }
+  estimateRequest = null;
+  Object.assign(draft, { status: "", message });
+  updateEstimate();
+}
+
+function shrinkPhoto(image, size, quality) {
+  const scale = Math.min(1, size / Math.max(image.width, image.height));
+  const canvas = document.createElement("canvas");
+  canvas.width = Math.max(1, Math.round(image.width * scale));
+  canvas.height = Math.max(1, Math.round(image.height * scale));
+  canvas.getContext("2d").drawImage(image, 0, 0, canvas.width, canvas.height);
+  return canvas.toDataURL("image/jpeg", quality);
 }
 
 function restoreBackup(text) {
@@ -2554,18 +2704,16 @@ const CHANGES = {
     const url = URL.createObjectURL(file);
     const image = new Image();
     image.onload = () => {
-      const scale = Math.min(1, 720 / Math.max(image.width, image.height));
-      const canvas = document.createElement("canvas");
-      canvas.width = Math.max(1, Math.round(image.width * scale));
-      canvas.height = Math.max(1, Math.round(image.height * scale));
-      canvas.getContext("2d").drawImage(image, 0, 0, canvas.width, canvas.height);
-      state.travelPhotoPreview = canvas.toDataURL("image/jpeg", .7);
+      // A small copy is saved with the meal, so many fit on the phone. The AI gets a sharper one.
+      Object.assign(state.photoDraft, { photo: shrinkPhoto(image, 480, .7), image: MEAL_AI_URL ? shrinkPhoto(image, 1280, .8).split(",")[1] : "" });
+      resetEstimate();
       URL.revokeObjectURL(url);
       updatePhoto();
     };
     image.onerror = () => { URL.revokeObjectURL(url); toast("That photo couldn't be opened. Try a different one."); };
     image.src = url;
   },
+  draftDate: (node) => { state.photoDraft.date = node.value; render(); },
   importBackup: (node) => {
     const file = node.files?.[0];
     node.value = "";
@@ -2608,16 +2756,19 @@ const FORMS = {
     if (!macros.calories) { toast("Enter calories or macros first."); form.elements.calories.focus(); return; }
     const name = form.elements.name.value.trim() || "Photo meal";
     const id = `travel-${slug(name)}-${Date.now()}`;
-    const meal = { id, name, travel: true, note: form.elements.note.value.trim(), photo: state.travelPhotoPreview, createdAt: new Date().toISOString(), items: [{ name, servings: 1, aliases: [name], inlineFood: { id: `${id}-food`, name, category: "Travel Meals", ...macros } }] };
+    const meal = { id, name, travel: true, note: form.elements.note.value.trim(), photo: state.photoDraft.photo, createdAt: new Date().toISOString(), items: [{ name, servings: 1, aliases: [name], inlineFood: { id: `${id}-food`, name, category: "Travel Meals", ...macros } }] };
     state.travelMeals = [meal, ...state.travelMeals];
-    let message = `${name} added to today`;
+    const day = draftDay();
+    let message = `${name} added to ${dayName(day)}`;
     if (!saveJSON(TRAVEL_MEALS_KEY, state.travelMeals)) {
       meal.photo = "";
       if (!saveJSON(TRAVEL_MEALS_KEY, state.travelMeals)) { state.travelMeals.shift(); return; }
       message = `${name} added without its photo, because storage is full. Delete old photo meals to free space.`;
     }
-    addToPlan(TRAVEL_SLOT, id);
-    state.travelPhotoPreview = "";
+    logMeal(day, meal);
+    estimateRequest?.abort();
+    estimateRequest = null;
+    state.photoDraft = newPhotoDraft();
     render();
     toast(message);
   },
@@ -2733,6 +2884,7 @@ document.addEventListener("click", (event) => {
 
 document.addEventListener("input", (event) => {
   const node = event.target;
+  if (node.matches("[data-draft]")) { state.photoDraft[node.name] = node.value; return; }
   if (node.matches("[data-search]")) { state.query = node.value; refreshList(); return; }
   if (node.matches("[data-picker-search]")) { state.modal.query = node.value; document.querySelector("[data-picker]").innerHTML = pickerList(state.modal.slot); return; }
   if (state.modal && node.closest(".sheet")) {

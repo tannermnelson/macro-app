@@ -1,4 +1,4 @@
-const CACHE_NAME = "macro-hub-2026-12-22-v17";
+const CACHE_NAME = "macro-hub-2026-12-22-v18";
 const APP_SHELL = [
   "./",
   "./index.html",
