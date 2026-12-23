@@ -31,7 +31,7 @@ Three things limit the bill:
 ## 1. Switch on Claude
 
 1. Search for **Amazon Bedrock** in the AWS search bar and open it.
-2. Open **Model catalog**, choose **Claude Opus 5.5**, and open it in the playground.
+2. Open **Models** (or **Model catalog**), choose **Claude Opus 5.5**, and click **Open in Workbench** (or the playground).
 3. Send any message, such as "hi".
 
 The first message accepts the model's terms and starts the subscription. AWS says this can take up to 15 minutes. If you see an access error, wait and send it again.
